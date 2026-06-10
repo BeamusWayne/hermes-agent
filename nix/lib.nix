@@ -200,6 +200,7 @@ in
 
       STALE=0
       FIXED=0
+      BUILD_CONFIRMED_STALE=0
       REPORT=""
 
       # All workspace packages share the root package-lock.json, so
@@ -254,6 +255,7 @@ in
         if [ -n "$CORRECT_HASH" ]; then
           echo "prefetch-npm-deps reported current ($OLD_HASH) but fetchNpmDeps wants $CORRECT_HASH" >&2
           NEW_HASH="$CORRECT_HASH"
+          BUILD_CONFIRMED_STALE=1
         elif echo "$VERIFY_OUT" | grep -qE "throttled|HTTP error 418|substituter .* is disabled|some outputs of .* are not valid"; then
           echo "skipped (transient cache failure — see primary nix build for real status)" >&2
           echo "$VERIFY_OUT" | tail -8 >&2
@@ -272,6 +274,32 @@ in
         fi
       fi
 
+      # The reverse disagreement: prefetch-npm-deps reports a hash that differs
+      # from the committed one. prefetch only hashes the lockfile contents and
+      # can disagree with fetchNpmDeps (what CI actually verifies), so confirm
+      # with a real build before declaring the committed hash stale — otherwise
+      # the apply path "fixes" nix/lib.nix back to its original content and
+      # reports changed=true with nothing to commit.
+      if [ "$BUILD_CONFIRMED_STALE" -eq 0 ]; then
+        if VERIFY_OUT=$(nix build ".#${attr}.npmDeps" --no-link --print-build-logs 2>&1); then
+          echo "ok (prefetch-npm-deps wants $NEW_HASH, but fetchNpmDeps verifies the committed hash)"
+          if [ -n "''${GITHUB_OUTPUT:-}" ]; then
+            { echo "stale=false"; echo "changed=false"; } >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+        fi
+        GOT_HASH=$(echo "$VERIFY_OUT" | awk '/got:/ {print $2; exit}')
+        if [ -n "$GOT_HASH" ]; then
+          # Genuinely stale — and nix just told us the right answer, so adopt
+          # it directly instead of trusting prefetch's value.
+          NEW_HASH="$GOT_HASH"
+        elif echo "$VERIFY_OUT" | grep -qE "throttled|HTTP error 418|substituter .* is disabled|some outputs of .* are not valid"; then
+          echo "skipped (transient cache failure — see primary nix build for real status)" >&2
+          echo "$VERIFY_OUT" | tail -8 >&2
+          exit 0
+        fi
+      fi
+
       HASH_LINE=$(grep -n 'npmDepsHash = "sha256-' "$LIB_FILE" | head -1 | cut -d: -f1)
       echo "stale: $LIB_FILE:$HASH_LINE $OLD_HASH -> $NEW_HASH"
       STALE=1
@@ -279,9 +307,9 @@ in
       if [ -n "$LINK_REPO" ] && [ -n "$LINK_SHA" ]; then
         LIB_URL="$LINK_SERVER/$LINK_REPO/blob/$LINK_SHA/$LIB_FILE#L$HASH_LINE"
         LOCK_URL="$LINK_SERVER/$LINK_REPO/blob/$LINK_SHA/$LOCK_FILE"
-        REPORT="- [\`$LIB_FILE:$HASH_LINE\`]($LIB_URL): \`$OLD_HASH\` → \`$NEW_HASH\` — lockfile: [\`$LOCK_FILE\`]($LOCK_URL)"$'\\n'
+        REPORT="- [\`$LIB_FILE:$HASH_LINE\`]($LIB_URL): \`$OLD_HASH\` → \`$NEW_HASH\` — lockfile: [\`$LOCK_FILE\`]($LOCK_URL)"
       else
-        REPORT="- \`$LIB_FILE:$HASH_LINE\`: \`$OLD_HASH\` → \`$NEW_HASH\`"$'\\n'
+        REPORT="- \`$LIB_FILE:$HASH_LINE\`: \`$OLD_HASH\` → \`$NEW_HASH\`"
       fi
 
       if [ "$MODE" = "--apply" ]; then
@@ -314,8 +342,11 @@ in
           [ "$STALE" -eq 1 ] && echo "stale=true" || echo "stale=false"
           [ "$FIXED" -eq 1 ] && echo "changed=true" || echo "changed=false"
           if [ -n "$REPORT" ]; then
+            # printf must end with a newline so the heredoc delimiter lands on
+            # its own line; otherwise the runner rejects the whole output file
+            # with "Matching delimiter not found".
             echo "report<<REPORT_EOF"
-            printf "%s" "$REPORT"
+            printf "%s\n" "$REPORT"
             echo "REPORT_EOF"
           fi
         } >> "$GITHUB_OUTPUT"
