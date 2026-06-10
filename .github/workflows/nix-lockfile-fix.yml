@@ -20,7 +20,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  actions: write
 
 concurrency:
   group: nix-lockfile-fix-${{ github.event.issue.number || github.event.inputs.pr_number || github.ref }}
@@ -51,6 +50,12 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # actions: write is needed only here (gh workflow run fallback); scoping
+    # it to this job keeps it away from the fix job, which checks out and
+    # executes PR-controlled code.
+    permissions:
+      contents: write
+      actions: write
     concurrency:
       group: auto-fix-main
       cancel-in-progress: true
