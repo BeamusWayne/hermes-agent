@@ -20,6 +20,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 concurrency:
   group: nix-lockfile-fix-${{ github.event.issue.number || github.event.inputs.pr_number || github.ref }}
@@ -39,8 +40,13 @@ jobs:
   #   3. Job-level concurrency with cancel-in-progress: true ensures
   #      back-to-back pushes collapse to the newest; ref: main checkout
   #      always operates on the latest branch state.
-  #   4. Uses a GitHub App token (not GITHUB_TOKEN) so the fix commit
-  #      triggers downstream nix.yml verification.
+  #   4. When GitHub App secrets (APP_ID / APP_PRIVATE_KEY) are configured,
+  #      pushes with an App token so the fix commit triggers downstream
+  #      nix.yml verification automatically. Without them, falls back to
+  #      GITHUB_TOKEN — whose pushes do NOT trigger workflows — and instead
+  #      dispatches nix.yml explicitly via `gh workflow run` (explicit
+  #      workflow_dispatch API calls DO create runs even with GITHUB_TOKEN),
+  #      so the fix commit is still verified either way.
   auto-fix-main:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -48,10 +54,13 @@ jobs:
     concurrency:
       group: auto-fix-main
       cancel-in-progress: true
+    env:
+      HAS_APP_CREDS: ${{ secrets.APP_ID != '' && secrets.APP_PRIVATE_KEY != '' }}
     steps:
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@7bfa3a4717ef143a604ee0a99d859b8886a96d00  # v1.9.3
+        if: env.HAS_APP_CREDS == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -59,7 +68,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           ref: main
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - uses: ./.github/actions/nix-setup
         with:
@@ -70,6 +79,7 @@ jobs:
         run: nix run .#fix-lockfiles -- --apply
 
       - name: Commit & push
+        id: push
         if: steps.apply.outputs.changed == 'true'
         shell: bash
         run: |
@@ -101,6 +111,7 @@ jobs:
           # the rebase, abort — a fresh auto-fix run will handle the new state.
           for attempt in 1 2 3; do
             if git push origin HEAD:main; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "::warning::Push attempt $attempt failed (non-fast-forward?), rebasing…"
@@ -121,6 +132,15 @@ jobs:
           done
           echo "::error::Failed to push after 3 rebase attempts"
           exit 1
+
+      # GITHUB_TOKEN pushes don't trigger workflows, so when we pushed with
+      # the fallback token (no App creds), dispatch nix.yml explicitly to
+      # keep the fix commit verified (safety invariant 4).
+      - name: Trigger nix verification (GITHUB_TOKEN fallback)
+        if: steps.push.outputs.pushed == 'true' && env.HAS_APP_CREDS != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run nix.yml --ref main
 
   # ── PR fix (manual / checkbox) ─────────────────────────────────────
   # Existing behavior: run on manual dispatch OR when a task-list
